@@ -17,6 +17,44 @@ const { join } = require("path");
 const store = new Store();
 const iconPath = join(__dirname, "/listen1_chrome_extension/images/logo.png");
 
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3];
+const DEFAULT_PLAYBACK_RATE = 1;
+const savedPlaybackRate = store.get("playbackRate");
+let playbackRate = PLAYBACK_RATES.includes(savedPlaybackRate)
+  ? savedPlaybackRate
+  : DEFAULT_PLAYBACK_RATE;
+/** 托盘当前显示的曲目，刷新倍速勾选态时复用，避免歌名被重置 */
+let trayTrack = { title: "暂无歌曲", artist: "  " };
+
+function formatPlaybackRate(rate) {
+  return `${Number.isInteger(rate) ? rate.toFixed(1) : rate}×`;
+}
+
+/** 唯一写入口：校验 -> 持久化 -> 广播 -> 刷新托盘勾选态 */
+function setPlaybackRate(rate) {
+  if (!PLAYBACK_RATES.includes(rate)) {
+    return false;
+  }
+  playbackRate = rate;
+  store.set("playbackRate", rate);
+  mainWindow?.webContents.send("playbackRate:changed", rate);
+  if (mainWindow != null) {
+    // 不传 track：保留托盘歌名，仅刷新倍速菜单的勾选态
+    initialTray(mainWindow);
+  }
+  return true;
+}
+
+/** @param {number} delta -1 减速 / +1 加速，到达边界后保持不变 */
+function stepPlaybackRate(delta) {
+  const index = PLAYBACK_RATES.indexOf(playbackRate);
+  const next = Math.min(
+    Math.max(index + delta, 0),
+    PLAYBACK_RATES.length - 1
+  );
+  setPlaybackRate(PLAYBACK_RATES[next]);
+}
+
 autoUpdater.checkForUpdatesAndNotify();
 
 let floatingWindowCssKey = undefined,
@@ -74,13 +112,12 @@ const globalShortcutMapping = {
  * @param {{ title: string; artist: string; }} [track]
  */
 function initialTray(mainWindow, track) {
-  track ||= {
-    title: "暂无歌曲",
-    artist: "  ",
-  };
+  if (track) {
+    trayTrack = track;
+  }
 
-  let nowPlayingTitle = `${track.title}`;
-  let nowPlayingArtist = `歌手: ${track.artist}`;
+  let nowPlayingTitle = `${trayTrack.title}`;
+  let nowPlayingArtist = `歌手: ${trayTrack.artist}`;
 
   function toggleVisiable() {
     mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show();
@@ -117,6 +154,22 @@ function initialTray(mainWindow, track) {
         mainWindow.webContents.send("globalShortcut", "right");
       },
     },
+    { type: "separator" },
+    {
+      label: "播放倍速",
+      submenu: PLAYBACK_RATES.map((rate) => ({
+        label:
+          rate === DEFAULT_PLAYBACK_RATE
+            ? `${formatPlaybackRate(rate)} (正常)`
+            : formatPlaybackRate(rate),
+        type: "radio",
+        checked: rate === playbackRate,
+        click() {
+          setPlaybackRate(rate);
+        },
+      })),
+    },
+    { type: "separator" },
     {
       label: "显示/隐藏窗口",
       click() {
@@ -333,6 +386,8 @@ function createWindow() {
       nodeIntegration: true,
       enableRemoteModule: true,
       contextIsolation: false,
+      sandbox: false,
+      preload: join(__dirname, "playbackRate.js"),
     },
     icon: iconPath,
     titleBarStyle: "hiddenInset",
@@ -591,6 +646,26 @@ function hack_referer_header(details) {
 
   details.requestHeaders = headers;
 }
+
+ipcMain.handle("playbackRate:getState", () => ({
+  rate: playbackRate,
+  rates: PLAYBACK_RATES.map((value) => ({
+    value,
+    label: formatPlaybackRate(value),
+  })),
+}));
+
+ipcMain.on("playbackRate:set", (event, rate) => {
+  setPlaybackRate(rate);
+});
+
+ipcMain.on("playbackRate:step", (event, action) => {
+  if (action === "reset") {
+    setPlaybackRate(DEFAULT_PLAYBACK_RATE);
+  } else if (action === -1 || action === 1) {
+    stepPlaybackRate(action);
+  }
+});
 
 ipcMain.on("currentLyric", (event, arg) => {
   if (floatingWindow && floatingWindow !== null) {
